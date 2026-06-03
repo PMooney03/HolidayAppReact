@@ -50,12 +50,17 @@ Thumbs.db
 # Project specific
 *.pyc
 migrations/__pycache__/
+certs/
+*.pem
+*.cer
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
 
 # Cordova (if folder still exists, don't commit it)
 cordova-app/
 
 AssignmentContextSheet.txt
-
-
 extract_files.py
 extract_js.py

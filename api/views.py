@@ -3,8 +3,10 @@ from rest_framework.decorators import action, api_view
 from rest_framework.response import Response
 from django.contrib.gis.geos import Point
 from django.contrib.gis.db.models.functions import Distance
+from django.contrib.gis.measure import D
 from django.db.models import Count, Avg, Min, Max, Sum
 import math
+import requests
 
 from cities.models import City
 from regions.models import Region
@@ -35,6 +37,10 @@ class CityViewSet(viewsets.ReadOnlyModelViewSet):
         city_type = self.request.query_params.get('city_type')
         if city_type:
             queryset = queryset.filter(city_type=city_type)
+
+        name = self.request.query_params.get('name')
+        if name:
+            queryset = queryset.filter(name__icontains=name)
 
         return queryset
 
@@ -230,27 +236,39 @@ class HotelViewSet(viewsets.ReadOnlyModelViewSet):
             radius = float(request.query_params.get('radius', 50))  # km
             
             point = Point(lng, lat, srid=4326)
-            
-            # Convert radius to meters
-            radius_m = radius * 1000
-            
-            hotels = Hotel.objects.annotate(
+
+            queryset = Hotel.objects.all()
+            star_rating = request.query_params.get('star_rating')
+            price_range = request.query_params.get('price_range')
+            if star_rating:
+                queryset = queryset.filter(star_rating=star_rating)
+            if price_range:
+                queryset = queryset.filter(price_range=price_range)
+
+            hotels = queryset.annotate(
                 distance=Distance('location', point)
             ).filter(
-                distance__lte=radius_m
+                location__distance_lte=(point, D(km=radius))
             ).order_by('distance')
-            
+
             serializer = self.get_serializer(hotels, many=True)
-            
+
             features = []
-            for item in serializer.data:
-                if item.get('geometry'):
-                    features.append({
-                        "type": "Feature",
-                        "geometry": item['geometry'],
-                        "properties": {k: v for k, v in item.items() if k != 'geometry'}
-                    })
-            
+            for hotel_obj, item in zip(hotels, serializer.data):
+                if not item.get('geometry'):
+                    continue
+                props = {k: v for k, v in item.items() if k != 'geometry'}
+                props['source'] = 'database'
+                props['type'] = 'tourism'
+                props['category'] = 'hotel'
+                props['icon'] = '🏨'
+                props['distance_km'] = round(float(hotel_obj.distance) * 111, 2)
+                features.append({
+                    "type": "Feature",
+                    "geometry": item['geometry'],
+                    "properties": props,
+                })
+
             return Response({
                 "type": "FeatureCollection",
                 "features": features
@@ -401,23 +419,35 @@ def all_pois_nearby(request):
             distance_km = point.distance(poi_point) * 111
             
             if distance_km <= radius:
+                props = {
+                    "name": poi['name'],
+                    "type": poi['poi_type'],
+                    "category": poi['category'],
+                    "icon": poi['icon'],
+                    "description": poi['description'],
+                    "address": poi['address'],
+                    "phone": poi['phone'],
+                    "website": poi['website'],
+                    "distance_km": round(distance_km, 2),
+                    "source": "openstreetmap",
+                }
+                for key in (
+                    'stars', 'stars_label', 'price_range', 'price_hint',
+                    'cuisine', 'opening_hours', 'takeaway', 'delivery',
+                    'outdoor_seating', 'brand', 'operator', 'rooms', 'beds',
+                    'email', 'internet_access', 'wheelchair', 'smoking',
+                    'reservation', 'facilities', 'wikipedia', 'wikidata',
+                ):
+                    if key in poi:
+                        props[key] = poi[key]
+
                 features.append({
                     "type": "Feature",
                     "geometry": {
                         "type": "Point",
                         "coordinates": [poi['longitude'], poi['latitude']]
                     },
-                    "properties": {
-                        "name": poi['name'],
-                        "type": poi['poi_type'],
-                        "category": poi['category'],
-                        "icon": poi['icon'],
-                        "description": poi['description'],
-                        "address": poi['address'],
-                        "phone": poi['phone'],
-                        "website": poi['website'],
-                        "distance_km": round(distance_km, 2)
-                    }
+                    "properties": props,
                 })
         
         # Sort by distance
@@ -434,3 +464,41 @@ def all_pois_nearby(request):
             {"error": "Invalid parameters. Provide lat, lng, and radius (optional)"},
             status=400
         )
+
+
+@api_view(['GET'])
+def approximate_location(request):
+    """Approximate client location from public IP (fallback when GPS unavailable over HTTP)."""
+    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip = forwarded.split(',')[0].strip() if forwarded else request.META.get('REMOTE_ADDR', '')
+
+    is_private = (
+        not ip
+        or ip.startswith('127.')
+        or ip == '::1'
+        or ip.startswith('192.168.')
+        or ip.startswith('10.')
+        or (ip.startswith('172.') and ip.split('.')[1].isdigit() and 16 <= int(ip.split('.')[1]) <= 31)
+    )
+
+    lookup_url = 'http://ip-api.com/json/?fields=status,lat,lon,city,country,message'
+    if not is_private:
+        lookup_url = f'http://ip-api.com/json/{ip}?fields=status,lat,lon,city,country,message'
+
+    try:
+        response = requests.get(lookup_url, timeout=5)
+        data = response.json()
+    except requests.RequestException as e:
+        return Response({"error": f"Location lookup failed: {e}"}, status=503)
+
+    if data.get('status') != 'success':
+        return Response({"error": data.get('message', 'Location lookup failed')}, status=503)
+
+    return Response({
+        "lat": data['lat'],
+        "lng": data['lon'],
+        "city": data.get('city', ''),
+        "country": data.get('country', ''),
+        "accuracy_km": 5,
+        "source": "network",
+    })

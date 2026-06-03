@@ -3,7 +3,11 @@ import math
 from django.contrib.gis.geos import Point
 from .models import Landmark
 
-OVERPASS_API_URL = "https://overpass-api.de/api/interpreter"
+OVERPASS_API_URLS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.openstreetmap.ru/api/interpreter",
+]
 
 # Category icons mapping
 CATEGORY_ICONS = {
@@ -33,36 +37,148 @@ CATEGORY_ICONS = {
 }
 
 def query_overpass(query):
-    """Execute an Overpass QL query"""
-    try:
-        response = requests.post(
-            OVERPASS_API_URL,
-            data={'data': query},
-            timeout=60  # Increased timeout for complex queries
-        )
-        response.raise_for_status()
-        result = response.json()
-        
-        # Check for Overpass API errors
-        if 'remark' in result:
-            print(f"Overpass API remark: {result['remark']}")
-        if 'elements' not in result:
-            print(f"Overpass API response missing 'elements': {result}")
-            return None
-            
-        return result
-    except requests.RequestException as e:
-        print(f"Overpass API error: {e}")
-        if hasattr(e, 'response') and e.response is not None:
-            try:
-                error_text = e.response.text
-                print(f"Overpass API error response: {error_text}")
-            except:
-                pass
-        return None
-    except Exception as e:
-        print(f"Unexpected error querying Overpass API: {e}")
-        return None
+    """Execute an Overpass QL query, trying backup servers if needed."""
+    headers = {
+        "User-Agent": "EuropeanUrbanMappingSystem/1.0 (local development)",
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+
+    for url in OVERPASS_API_URLS:
+        try:
+            response = requests.post(
+                url,
+                data={'data': query},
+                headers=headers,
+                timeout=60,
+            )
+            response.raise_for_status()
+            result = response.json()
+
+            if 'remark' in result:
+                print(f"Overpass API remark ({url}): {result['remark']}")
+            if 'elements' not in result:
+                print(f"Overpass API response missing 'elements' from {url}: {result}")
+                continue
+
+            return result
+        except requests.RequestException as e:
+            print(f"Overpass API error ({url}): {e}")
+            if hasattr(e, 'response') and e.response is not None:
+                try:
+                    print(f"Overpass API error response: {e.response.text}")
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"Unexpected error querying Overpass API ({url}): {e}")
+
+    return None
+
+def format_osm_address(tags):
+    """Build a readable address from OSM addr:* tags."""
+    if tags.get('addr:full'):
+        return tags['addr:full']
+    line1 = ' '.join(
+        filter(None, [tags.get('addr:housenumber'), tags.get('addr:street')])
+    )
+    line2 = ', '.join(
+        filter(None, [tags.get('addr:city'), tags.get('addr:postcode'), tags.get('addr:country')])
+    )
+    if line1 and line2:
+        return f'{line1}, {line2}'
+    return line1 or line2 or tags.get('addr:street', '')
+
+def extract_osm_extras(tags):
+    """Pull ratings, prices, contact info, and amenities from OSM tags when present."""
+    extras = {}
+
+    stars_raw = (
+        tags.get('stars')
+        or tags.get('rating:stars')
+        or tags.get('tourism:stars')
+        or tags.get('star_rating')
+    )
+    if stars_raw:
+        try:
+            extras['stars'] = int(float(stars_raw))
+        except (ValueError, TypeError):
+            extras['stars_label'] = str(stars_raw)
+
+    price_range = tags.get('price_range')
+    if price_range:
+        extras['price_range'] = price_range
+
+    charge = tags.get('charge') or tags.get('fee') or tags.get('payment')
+    if charge:
+        extras['price_hint'] = charge
+
+    cuisine = tags.get('cuisine') or tags.get('cuisine:en')
+    if cuisine:
+        extras['cuisine'] = cuisine.replace(';', ', ')
+
+    opening_hours = tags.get('opening_hours')
+    if opening_hours:
+        extras['opening_hours'] = opening_hours
+
+    if tags.get('takeaway') == 'yes':
+        extras['takeaway'] = True
+    if tags.get('delivery') == 'yes':
+        extras['delivery'] = True
+    if tags.get('outdoor_seating') == 'yes':
+        extras['outdoor_seating'] = True
+
+    brand = tags.get('brand')
+    if brand:
+        extras['brand'] = brand
+
+    operator = tags.get('operator')
+    if operator:
+        extras['operator'] = operator
+
+    if tags.get('rooms'):
+        extras['rooms'] = tags['rooms']
+    if tags.get('beds'):
+        extras['beds'] = tags['beds']
+
+    email = tags.get('email') or tags.get('contact:email')
+    if email:
+        extras['email'] = email
+
+    internet_access = tags.get('internet_access')
+    if internet_access:
+        extras['internet_access'] = internet_access
+
+    wheelchair = tags.get('wheelchair')
+    if wheelchair:
+        extras['wheelchair'] = wheelchair
+
+    smoking = tags.get('smoking')
+    if smoking:
+        extras['smoking'] = smoking
+
+    if tags.get('reservation') == 'yes':
+        extras['reservation'] = True
+
+    facilities = []
+    if tags.get('swimming_pool') == 'yes':
+        facilities.append('Pool')
+    if tags.get('spa') == 'yes':
+        facilities.append('Spa')
+    if tags.get('sauna') == 'yes':
+        facilities.append('Sauna')
+    if tags.get('air_conditioning') == 'yes':
+        facilities.append('A/C')
+    if tags.get('breakfast') == 'yes':
+        facilities.append('Breakfast')
+    if facilities:
+        extras['facilities'] = ', '.join(facilities)
+
+    if tags.get('wikipedia'):
+        extras['wikipedia'] = tags['wikipedia']
+    if tags.get('wikidata'):
+        extras['wikidata'] = tags['wikidata']
+
+    return extras
 
 def get_landmarks_in_bbox(min_lat, min_lng, max_lat, max_lng, landmark_types=None):
     """
@@ -414,10 +530,10 @@ def get_all_pois_in_bbox(min_lat, min_lng, max_lat, max_lng):
             'longitude': lng,
             'icon': icon,
             'description': tags.get('description', tags.get('description:en', '')),
-            'address': tags.get('addr:street', ''),
-            'phone': tags.get('phone', ''),
-            'website': tags.get('website', ''),
-            'osm_tags': tags
+            'address': format_osm_address(tags),
+            'phone': tags.get('phone') or tags.get('contact:phone') or tags.get('contact:mobile', ''),
+            'website': tags.get('website') or tags.get('contact:website') or tags.get('url', ''),
+            **extract_osm_extras(tags),
         })
     
     return pois
